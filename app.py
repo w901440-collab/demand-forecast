@@ -27,7 +27,7 @@ FOOTER_NAMES = (
 
 # --- Collecte CSV / Admin ---
 UPLOAD_DIR = "uploads"
-ADMIN_PASSWORD = "admin123"   
+ADMIN_PASSWORD = "cr7"   
 GITHUB_TOKEN = ""
 GITHUB_REPO = "w901440-collab/demand-forecast"             
 
