@@ -26,7 +26,7 @@ FOOTER_NAMES = (
 
 # --- Collecte CSV / Admin ---
 UPLOAD_DIR = "uploads"
-ADMIN_PASSWORD = "admin123"   # <-- change this
+ADMIN_PASSWORD = "cr7"   # <-- change this
 GITHUB_TOKEN = ""
 GITHUB_REPO = ""              # e.g. "username/demand-forecast"
 
