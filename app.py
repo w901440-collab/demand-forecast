@@ -1,3 +1,12 @@
+import os
+import io
+import json
+import time
+import base64
+import hashlib
+import urllib.request
+import urllib.error
+
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -15,7 +24,167 @@ FOOTER_NAMES = (
     "Abderahman - El Hazibi Mohammed Houssam - El Attab Yahya"
 )
 
+# --- Collecte CSV / Admin ---
+UPLOAD_DIR = "uploads"
+ADMIN_PASSWORD = "admin123"   # <-- change this
+GITHUB_TOKEN = ""
+GITHUB_REPO = ""              # e.g. "username/demand-forecast"
+
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
 st.set_page_config(page_title="Prévision de la demande", layout="wide")
+
+# Optional secrets (Streamlit Cloud -> Settings -> Secrets)
+try:
+    if "ADMIN_PASSWORD" in st.secrets:
+        ADMIN_PASSWORD = st.secrets["ADMIN_PASSWORD"]
+    if "GITHUB_TOKEN" in st.secrets:
+        GITHUB_TOKEN = st.secrets["GITHUB_TOKEN"]
+    if "GITHUB_REPO" in st.secrets:
+        GITHUB_REPO = st.secrets["GITHUB_REPO"]
+except Exception:
+    pass
+
+
+# ============================================================
+# CSV COLLECTION HELPERS
+# ============================================================
+def push_to_github(filename, file_bytes):
+    """Optional: also save CSV in GitHub repo/uploads/ so it persists."""
+    if not GITHUB_TOKEN or not GITHUB_REPO:
+        return False
+    try:
+        api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/uploads/{filename}"
+        headers = {
+            "Authorization": f"Bearer {GITHUB_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+        }
+
+        # Check if file already exists to get sha
+        sha = None
+        try:
+            req = urllib.request.Request(api_url, headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                sha = data.get("sha")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                return False
+        except Exception:
+            return False
+
+        payload = {
+            "message": f"upload {filename}",
+            "content": base64.b64encode(file_bytes).decode("utf-8"),
+        }
+        if sha:
+            payload["sha"] = sha
+
+        req = urllib.request.Request(
+            api_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="PUT",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status in (200, 201)
+    except Exception:
+        return False
+
+
+def _detect_date_range(df):
+    """Try to detect date column and return (min_date, max_date, date_col)."""
+    try:
+        for col in df.columns:
+            if "date" in str(col).lower():
+                parsed = pd.to_datetime(df[col], errors="coerce").dropna()
+                if len(parsed):
+                    return str(parsed.min()), str(parsed.max()), col
+        # fallback: try each column
+        for col in df.columns:
+            parsed = pd.to_datetime(df[col], errors="coerce").dropna()
+            if len(parsed) > max(3, len(df) * 0.5):
+                return str(parsed.min()), str(parsed.max()), col
+    except Exception:
+        pass
+    return "", "", ""
+
+
+def save_uploaded_csv(file_bytes, original_name, colleague):
+    """Save uploaded CSV + metadata in uploads/ (deduplicated by content hash)."""
+    h = hashlib.md5(file_bytes).hexdigest()
+    safe_name = "".join(c for c in original_name if c.isalnum() or c in "._-")
+    if not safe_name:
+        safe_name = "file.csv"
+    stored_name = f"{h[:8]}_{safe_name}"
+    fpath = os.path.join(UPLOAD_DIR, stored_name)
+    meta_path = fpath + ".json"
+
+    colleague = (colleague or "Anonyme").strip()
+
+    if os.path.exists(meta_path):
+        # Update colleague list / count
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            cols = meta.get("colleagues", [])
+            if colleague not in cols:
+                cols.append(colleague)
+            meta["colleagues"] = cols
+            meta["upload_count"] = int(meta.get("upload_count", 1)) + 1
+            meta["last_upload_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        return fpath
+
+    # New file
+    with open(fpath, "wb") as f:
+        f.write(file_bytes)
+
+    rows, columns, date_min, date_max, parse_error = 0, [], "", "", ""
+    try:
+        df_tmp = pd.read_csv(io.BytesIO(file_bytes))
+        rows = int(len(df_tmp))
+        columns = [str(c) for c in df_tmp.columns]
+        date_min, date_max, _ = _detect_date_range(df_tmp)
+    except Exception as e:
+        parse_error = str(e)
+
+    meta = {
+        "original_name": original_name,
+        "stored_name": stored_name,
+        "colleagues": [colleague],
+        "first_upload_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "last_upload_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "upload_count": 1,
+        "rows": rows,
+        "columns": columns,
+        "size_kb": round(len(file_bytes) / 1024.0, 2),
+        "date_min": date_min,
+        "date_max": date_max,
+        "parse_error": parse_error,
+    }
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+
+    push_to_github(stored_name, file_bytes)
+    return fpath
+
+
+def get_upload_records():
+    records = []
+    for fn in sorted(os.listdir(UPLOAD_DIR)):
+        if fn.endswith(".json"):
+            try:
+                with open(os.path.join(UPLOAD_DIR, fn), "r", encoding="utf-8") as f:
+                    records.append(json.load(f))
+            except Exception:
+                pass
+    return records
+
 
 # ============================================================
 # DATA
@@ -84,8 +253,6 @@ def make_future_index(series, horizon):
 
 # ============================================================
 # FORECASTING MODELS
-# All models return forecast values as arrays. The same functions
-# are used for testing and for the final forecast.
 # ============================================================
 def forecast_naive(values, horizon, period=7):
     return np.repeat(float(values[-1]), horizon)
@@ -215,6 +382,9 @@ st.caption("Mini-projet – Supply Chain Management")
 # ============================================================
 with st.sidebar:
     st.header("Paramètres")
+
+    colleague_name = st.text_input("Votre nom (suivi)", value="")
+
     source = st.radio("Source des données", ["Démonstration", "Upload CSV"])
     raw_data = demo_data() if source == "Démonstration" else None
 
@@ -222,7 +392,15 @@ with st.sidebar:
         uploaded_file = st.file_uploader("Choisir un fichier CSV", type=["csv"])
         if uploaded_file is not None:
             try:
-                raw_data = pd.read_csv(uploaded_file)
+                file_bytes = uploaded_file.getvalue()
+            except Exception:
+                file_bytes = uploaded_file.read()
+
+            # Save the uploaded CSV for admin tracking
+            save_uploaded_csv(file_bytes, uploaded_file.name, colleague_name)
+
+            try:
+                raw_data = pd.read_csv(io.BytesIO(file_bytes))
             except Exception as error:
                 st.error(f"Impossible de lire le fichier CSV : {error}")
 
@@ -242,6 +420,72 @@ with st.sidebar:
         default=["Seasonal Naive", "Holt"],
     )
 
+    st.markdown("---")
+    st.header("Admin")
+    admin_mode = st.checkbox("Mode Admin (suivi des CSV)")
+    if admin_mode:
+        pwd = st.text_input("Mot de passe admin", type="password")
+        if pwd != ADMIN_PASSWORD:
+            st.error("Mot de passe incorrect.")
+            admin_mode = False
+
+# ============================================================
+# ADMIN PANEL (visible only when logged in)
+# ============================================================
+if admin_mode:
+    st.subheader("📊 Collecte des données - Admin")
+    records = get_upload_records()
+
+    if not records:
+        st.info("Aucun CSV reçu pour le moment.")
+    else:
+        total_files = len(records)
+        total_rows = sum(int(r.get("rows", 0) or 0) for r in records)
+        total_kb = round(sum(float(r.get("size_kb", 0) or 0) for r in records), 2)
+        all_colleagues = set()
+        for r in records:
+            for c in r.get("colleagues", []):
+                all_colleagues.add(c)
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Fichiers CSV reçus", total_files)
+        c2.metric("Total lignes", total_rows)
+        c3.metric("Taille totale (KB)", total_kb)
+        c4.metric("Collègues uniques", len(all_colleagues))
+
+        table = []
+        for r in records:
+            table.append({
+                "Fichier original": r.get("original_name", ""),
+                "Collègue(s)": ", ".join(r.get("colleagues", [])),
+                "Dernier envoi": r.get("last_upload_at", ""),
+                "Envois": r.get("upload_count", 1),
+                "Lignes": r.get("rows", 0),
+                "Colonnes": ", ".join(r.get("columns", [])),
+                "Taille (KB)": r.get("size_kb", 0),
+                "Période": f"{r.get('date_min','')[:10]} → {r.get('date_max','')[:10]}" if r.get("date_min") else "",
+            })
+        st.dataframe(pd.DataFrame(table), use_container_width=True, hide_index=True)
+
+        st.markdown("### Télécharger les CSV collectés")
+        for r in records:
+            stored = r.get("stored_name")
+            path = os.path.join(UPLOAD_DIR, stored)
+            if stored and os.path.exists(path):
+                with open(path, "rb") as f:
+                    data_bytes = f.read()
+                st.download_button(
+                    f"⬇️ {r.get('original_name')} — {', '.join(r.get('colleagues', []))}",
+                    data=data_bytes,
+                    file_name=r.get("original_name", stored),
+                    mime="text/csv",
+                    key=f"dl_{stored}",
+                )
+    st.markdown("---")
+
+# ============================================================
+# MAIN APP
+# ============================================================
 if raw_data is None:
     st.info("Choisissez une source de données dans le menu à gauche.")
     st.stop()
@@ -267,6 +511,13 @@ if len(series) and (series < 0).any():
 if len(series) < 15:
     st.warning(f"Série trop courte : {len(series)} observation(s). Il faut au minimum 15 points.")
     st.stop()
+
+# Info box: how much data the AI is receiving for this file
+st.info(
+    f"📥 Données transmises au modèle : **{len(series)} lignes valides**, "
+    f"**{len(raw_data.columns)} colonnes** dans le fichier, "
+    f"période du **{series.index.min().date()}** au **{series.index.max().date()}**."
+)
 
 # ============================================================
 # HISTORICAL DATA AND KPIs
