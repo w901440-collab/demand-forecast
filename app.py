@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
+from sklearn.ensemble import RandomForestRegressor
 
 # ============================================================
 # CONFIGURATION
@@ -290,12 +291,58 @@ def forecast_linear(values, horizon, period=7):
     return np.polyval(coefficients, future_x)
 
 
+def forecast_random_forest(values, horizon, period=7):
+    """Train a Random Forest on lag features, then forecast recursively."""
+    y = np.asarray(values, dtype=float)
+    if len(y) < 15:
+        raise ValueError("Random Forest nécessite au moins 15 observations.")
+
+    # Use short lags, and add a seasonal lag only when enough history exists.
+    lags = [1, 2, 3]
+    if period >= 4 and len(y) >= period + 10:
+        lags.append(int(period))
+    lags = sorted(set(lags))
+    max_lag = max(lags)
+
+    def make_features(history):
+        features = [float(history[-lag]) for lag in lags]
+        features.append(float(np.mean(history[-min(3, len(history)):])) )
+        features.append(float(np.mean(history[-min(7, len(history)):])) )
+        return features
+
+    X, target = [], []
+    for i in range(max_lag, len(y)):
+        X.append(make_features(y[:i]))
+        target.append(float(y[i]))
+
+    if len(X) < 8:
+        raise ValueError("Pas assez d'observations pour entraîner Random Forest.")
+
+    model = RandomForestRegressor(
+        n_estimators=150,
+        max_depth=8,
+        min_samples_leaf=2,
+        random_state=42,
+        n_jobs=-1,
+    )
+    model.fit(np.asarray(X), np.asarray(target))
+
+    history = list(y.astype(float))
+    predictions = []
+    for _ in range(horizon):
+        next_value = float(model.predict([make_features(history)])[0])
+        predictions.append(next_value)
+        history.append(next_value)
+    return np.asarray(predictions)
+
+
 MODELS = {
     "Naive": forecast_naive,
     "Seasonal Naive": forecast_seasonal_naive,
     "Moyenne mobile": forecast_moving_average,
     "Holt": forecast_holt,
     "Tendance linéaire": forecast_linear,
+    "Random Forest (Machine Learning)": forecast_random_forest,
 }
 
 
@@ -417,7 +464,7 @@ with st.sidebar:
     selected_models = st.multiselect(
         "Modèles à comparer",
         list(MODELS.keys()),
-        default=["Seasonal Naive", "Holt"],
+        default=["Seasonal Naive", "Holt", "Random Forest (Machine Learning)"],
     )
 
     st.markdown("---")
@@ -556,7 +603,8 @@ if len(train) < 2:
 st.subheader("2. Évaluation et comparaison des modèles")
 st.caption(
     f"Découpage chronologique : {len(train)} observation(s) pour l'entraînement "
-    f"et {len(test)} pour le test. Fréquence estimée : {freq}."
+    f"et {len(test)} pour le test. Fréquence estimée : {freq}. "
+    "Random Forest apprend à partir des valeurs passées (lags et moyennes mobiles)."
 )
 
 results = []
