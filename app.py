@@ -26,9 +26,9 @@ FOOTER_NAMES = (
 
 # --- Collecte CSV / Admin ---
 UPLOAD_DIR = "uploads"
-ADMIN_PASSWORD = "cr7"   # <-- change this
+ADMIN_PASSWORD = "cr7"   
 GITHUB_TOKEN = ""
-GITHUB_REPO = ""              # e.g. "username/demand-forecast"
+GITHUB_REPO = "w901440-collab/demand-forecast"             
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
